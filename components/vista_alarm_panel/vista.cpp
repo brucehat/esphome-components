@@ -454,7 +454,7 @@ void Vista::onLrr(char *cbuf, int *idx)
   //response to a f9 resend. Send back last message
   if (_retriesf9 > 0 && _retriesf9 < 4 && lrrSupervisor)
   {
-    if (peekNextKpAddr() == LRRADDR)
+    if (peekNextChar().kpaddr == LRRADDR)
       getChar(); //remove last request
     sendBuffer(_lcbuf,_lcbuflen);
     _expectByte = _lcbuf[0];
@@ -790,20 +790,6 @@ void Vista::write(const char key, uint8_t addr)
   }
 }
 
-void Vista::writeDirect(const char key, uint8_t addr, uint8_t seq)
-{
-  if (!addr || addr > 23)
-    return;
-
-  keyType kt;
-  kt.key = key;
-  kt.kpaddr = addr;
-  kt.direct = true;
-  kt.count = 0;
-  kt.seq = seq;
-  _outbuf[_inbufIdx] = kt;
-  _inbufIdx = (_inbufIdx + 1) % CMDBUFSIZE;
-}
 
 void Vista::write(const char key)
 {
@@ -827,12 +813,19 @@ void Vista::writeDirect(const char *receivedKeys, uint8_t addr, size_t len, bool
     return;
   int x = 0;
 
-  uint8_t seq = (((++_writeSeq) << 6) & 0xc0) | (addr & 0x3F); // so that we don't mix cmd sequences
+  uint8_t seq = (((++_writeSeq) << 6) & 0xc0) | (addr & 0x3F); // so that we don't mix direct cmd sequences with regular keypad cmds
   if (auiFlag)
     seq |= 0x20;
   while (x < len)
   {
-    writeDirect(receivedKeys[x++], addr, seq);
+    keyType kt;
+    kt.key = receivedKeys[x++];
+    kt.kpaddr = addr;
+    kt.direct = true;
+    kt.count = 0;
+    kt.seq = seq;
+    _outbuf[_inbufIdx] = kt;
+    _inbufIdx = (_inbufIdx + 1) % CMDBUFSIZE;
   }
 }
 
@@ -858,13 +851,12 @@ keyType Vista::getChar()
   return c;
 }
 
-uint8_t Vista::peekNextKpAddr()
-{
-  if (_outbufIdx == _inbufIdx)
-    return 0;
-  keyType c = _outbuf[_outbufIdx];
-  return c.kpaddr;
+keyType Vista::peekNextChar(){
+    if (_outbufIdx == _inbufIdx)
+      return  keyType_INIT;
+    return _outbuf[_outbufIdx];
 }
+
 
 bool Vista::sendPending()
 {
@@ -934,12 +926,12 @@ void Vista::writeChars()
     _retryAddr=0;
     while (charAvail() && sz < OUTBUFSIZE)
     {
-      if (!(lastkpaddr == 0 || lastkpaddr == peekNextKpAddr()))
+      if (!(lastkpaddr == 0 || lastkpaddr == peekNextChar().kpaddr)) //check if next char is for current address otherswise exit and send current buffer.
         break;
-      if (!(lastseq == 0 || lastseq == _outbuf[_outbufIdx].seq))
+      if (!(lastseq == 0 || lastseq == peekNextChar().seq)) //for direct cmds if the next seq is not the same, then exit and send buffer
         break;
       kt = getChar();
-      if (!kt.kpaddr) break; //should not be needed
+      if (!kt.kpaddr) break; //should not be needed - just in case
       c = kt.key;
       if (c == '|' && !kt.direct ) // break sequence and send the previous immediately
         break;
@@ -1053,12 +1045,27 @@ void Vista::writeChars()
   
 //   /* push_status = ; */
 //  }
+
+// Request-to-send in the poll window. After the sync the panel sends short (~1 ms) low pulses, and
+// each address group answers on its own pulse: addresses 0-7 at the end of the sync, 8-15 at the end
+// of the first short pulse, 16-23 at the end of the second. Groups before ours get FF (start bit only).
+// Byte 0 goes out now; the others are sent from rxHandleISR() when the matching pulse ends, instead of
+// back to back (back to back only lines up when the panel's pulse spacing matches our 2.29 ms bytes).
+void IRAM_ATTR Vista::startPollRequest(uint8_t addr)
+{
+  _pollMask[0] = addrToBitmask1(addr);
+  _pollMask[1] = addrToBitmask2(addr);
+  _pollMask[2] = addrToBitmask3(addr);
+  _pollBytes = addr < 8 ? 1 : (addr < 16 ? 2 : 3);
+  vistaSerial->write(_pollMask[0], false, 4800);
+  _pollSlot = _pollBytes > 1 ? 1 : 0;
+}
+
  
 
 void IRAM_ATTR Vista::rxHandleISR()
 {
   disableInterrupts();
-  static byte b;
   static uint8_t ackAddr;
   static uint8_t ackCount=0;
     #if defined(USE_ESP_IDF) or defined(ESP32)
@@ -1066,7 +1073,7 @@ void IRAM_ATTR Vista::rxHandleISR()
   #else
   bool level=digitalRead(_rxPin);
   #endif
-    if ( level == _invertRead)
+    if ( level == _invertRead) // we got rising pulse
   {
     if (_lowTime)
      _lowTime = micros() - _lowTime;
@@ -1079,16 +1086,11 @@ void IRAM_ATTR Vista::rxHandleISR()
       _markPulse = 2;
 
       ackAddr = _inFaultIdx == _outFaultIdx ? 0xFF : _zoneExpanders[_faultQueue[_outFaultIdx]].expansionAddr;
-
+      _pollSlot = 0;
+      _pollBytes = 0;
       if (ackAddr > 0 && ackAddr < 24)
       {
-        vistaSerial->write(addrToBitmask1(ackAddr), false, 4800);
-        b = addrToBitmask2(ackAddr);
-        if (b)
-          vistaSerial->write(b, false, 4800);
-        b = addrToBitmask3(ackAddr);
-        if (b)
-          vistaSerial->write(b, false, 4800);
+        startPollRequest(ackAddr);
       }
       else if (_outbufIdx != _inbufIdx || _retries)
       {
@@ -1115,13 +1117,7 @@ void IRAM_ATTR Vista::rxHandleISR()
             _outbuf[_outbufIdx].count++;
           
           if (ackAddr > 0 && ackAddr < 24) {
-            vistaSerial->write(addrToBitmask1(ackAddr), false, 4800);
-            b = addrToBitmask2(ackAddr);
-            if (b)
-              vistaSerial->write(b, false, 4800);
-            b = addrToBitmask3(ackAddr);
-            if (b)
-              vistaSerial->write(b, false, 4800);
+            startPollRequest(ackAddr);
             _pendingAck=true;
 
           }
@@ -1129,6 +1125,15 @@ void IRAM_ATTR Vista::rxHandleISR()
         }
       }
       _rxState = sPolling; // set flag to skip capturing pulses in the receive buffer during polling phase
+    }  
+    else if (_pollSlot && _rxState == sPolling && _lowTime < 1600)
+    { // end of one of the panel's short poll pulses: send the next group's request byte. No lower
+      // bound: edges are not serviced while we write a byte, so a pulse that started during our
+     // write reads short, and one that came and went entirely during it reads 0. Either way the
+      // next byte goes out now, which on a panel with tight pulse spacing is the old back-to-back
+      // timing.
+      vistaSerial->write(_pollMask[_pollSlot], false, 4800);
+      _pollSlot = (_pollSlot + 1 < _pollBytes) ? _pollSlot + 1 : 0;
     }
     else if (_lowTime > 4600 && _rxState == sPolling)
     { // 2400 baud cmd preamble
@@ -1521,7 +1526,7 @@ bool Vista::handle()
       else if (_expectCmd == 0xf9)
       {
         //request an F9 resend since we did not get the ack from the panel
-        if (peekNextKpAddr() != LRRADDR) {
+        if (peekNextChar().kpaddr != LRRADDR) {
             keyType kt;
             kt.kpaddr = LRRADDR;
             kt.count = 0;
@@ -1639,7 +1644,7 @@ bool Vista::handle()
       gidx = 0;
       _cbuf[gidx++] = x;
       readChars(1, _cbuf, &gidx);
-      uint8_t kpaddr = _retries ? _retryAddr : peekNextKpAddr();
+      uint8_t kpaddr = _retries ? _retryAddr : peekNextChar().kpaddr;
       if (_cbuf[1] == kpaddr && kpaddr > 0)
       {
         _pendingAck=false;
