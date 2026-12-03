@@ -303,6 +303,7 @@ unsigned long micros() {
         byte zone;
         byte tamper : 1;
         byte battery_low : 1;
+        byte fault : 1;
         byte open : 1;
         byte alarm : 1;
         byte enabled : 1;
@@ -420,6 +421,7 @@ unsigned long micros() {
       int activePartition = 1;
       unsigned long cmdWaitTime;
       bool extendedBufferFlag = false;
+      byte subStatus=0;
 
       uint32_t refreshTimeSetting = 10 * 60 * 1000; // milliseconds - 10 minutes
       unsigned long lastTroubleLightTime;
@@ -427,10 +429,11 @@ unsigned long micros() {
       byte debug;
       const char *laststatus;
       const char *accessCode;
-      const char *fetchCmd = "*21#7##";
+      const char *fetchCmd = "*21#7#5#6##";
       const char *userCodes;
       byte maxZones = maxZonesDefault;
       int defaultPartition = 1;
+      bool zonesEnabled=false;
 
       uint8_t expanderAddr1 = 0;
       uint8_t expanderAddr2 = 0;
@@ -449,6 +452,7 @@ unsigned long micros() {
         unsigned long keyPressTime;
         byte lastStatus;
         byte status;
+        byte responseStatus;
         byte digits;
         byte editIdx;
         byte currentSelection;
@@ -470,6 +474,7 @@ unsigned long micros() {
           .zone = 0,
           .tamper = false,
           .battery_low = false,
+          .fault = false,
           .open = false,
           .alarm = false,
           .enabled = false,
@@ -480,7 +485,6 @@ unsigned long micros() {
         };
 
       sensorObjType sensorObjType_NULL = sensorObjType_INIT;
-          
 
       sensorObjType *getZone(byte z,bool create=false);
       sensorObjType *getSensorObj(const char * id_type);
@@ -569,6 +573,7 @@ unsigned long micros() {
       bool check051bCmd();
 
       void printPacket(const char *label, char cmd, volatile byte cbuf[], int len);
+      void printXXPacket(const char *label, char cmd, volatile byte cbuf[], int len);
 
       byte getPartitionE6(byte panelByte);
 
@@ -608,7 +613,10 @@ unsigned long micros() {
 
       byte getPreviousAlarmedZone(byte start, byte partition);
 
-      void getBypassZones(byte partition);
+      void getBypassZones(byte partition=0);
+      void getLowBatteryZones(byte partition=0);
+      void getFaultedZones(byte partition=0);
+      
 #if defined(ARDUINO_MQTT)
     public:
       void loop();
@@ -631,8 +639,6 @@ unsigned long micros() {
       void processBuzzer(byte panelByte,byte partition);
 
       void printPanel_0x6E();
-
-      void processLowBatteryZones();
 
       void processRelayCmd();
 
